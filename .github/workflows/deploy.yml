@@ -1,0 +1,106 @@
+name: Deploy
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Commit SHA to build (leave empty for the latest commit of the branch)
+        required: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Sign in to the GitHub container registry
+        env:
+          GITHUB_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GITHUB_PASSWORD" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build, push and request deployment
+        env:
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+          DEPLOY_URL: https://deployments.samsherv.in
+        run: |
+          python3 - <<'PYTHON'
+          import json, os, subprocess, sys, urllib.error, urllib.request
+
+          def run(*command):
+              return subprocess.check_output(command, text=True).strip()
+
+          def api(path, body=None):
+              token = os.environ.get("DEPLOY_TOKEN") or sys.exit("Add the DEPLOY_TOKEN repository secret.")
+              request = urllib.request.Request(
+                  os.environ["DEPLOY_URL"] + path,
+                  None if body is None else json.dumps(body).encode(),
+                  {"Authorization": f"Bearer {token}", "Content-Type": "application/json",
+                   "User-Agent": "deploy-workflow"})
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as error:
+                  sys.exit(f"Deployment service said {error.code}: {error.read().decode()[:500]}")
+
+          def digest(image):
+              name = image.rsplit(":", 1)[0] if ":" in image.rsplit("/", 1)[-1] else image
+              found = json.loads(run("docker", "image", "inspect", image, "--format", "{{json .RepoDigests}}"))
+              return next((item for item in found if item.startswith(name + "@")), found[0])
+
+          config = api("/api/build-config")
+          repository = os.environ["GITHUB_REPOSITORY"].lower()
+          sha = run("git", "rev-parse", "HEAD")
+          if config["mode"] == "dockerfile":
+              base = "dsvc.compose.json"
+              build = {"context": os.path.abspath(config["context"]),
+                       "dockerfile": os.path.abspath(config["file"])}
+              with open(base, "w") as output:
+                  json.dump({"services": {"app": {"build": build}}}, output)
+          else:
+              base = config["file"]
+
+          services = json.loads(run("docker", "compose", "-f", base, "config", "--format", "json"))["services"]
+          built = [name for name, spec in services.items() if spec.get("build")]
+          override = {name: {"image": f"ghcr.io/{repository}-{name}:{sha}", "build": {"labels": {
+              "org.opencontainers.image.source": f"https://github.com/{repository}"}}} for name in built}
+          with open("dsvc.override.json", "w") as output:
+              json.dump({"services": override}, output)
+          compose = ["docker", "compose", "-f", base, "-f", "dsvc.override.json"]
+          if built:
+              subprocess.check_call(compose + ["build", *built])
+              subprocess.check_call(compose + ["push", *built])
+
+          manifest = json.loads(run(*compose, "config", "--format", "json"))
+          exposed = {}
+          for name, spec in manifest["services"].items():
+              image = spec["image"]
+              if name not in built:
+                  subprocess.check_call(["docker", "pull", "--quiet", image])
+              exposed[name] = list(json.loads(run(
+                  "docker", "image", "inspect", image, "--format", "{{json .Config.ExposedPorts}}")) or {})
+              spec["image"] = digest(image)
+
+          result = api("/api/queue", {
+              "repository": repository,
+              "branch": os.environ["GITHUB_REF_NAME"],
+              "sha": sha,
+              "event": os.environ["GITHUB_EVENT_NAME"],
+              "run_url": f"https://github.com/{repository}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
+              "manifest": {"services": manifest["services"], "volumes": manifest.get("volumes") or {},
+                           "exposed": exposed},
+          })
+          print(result["message"])
+          PYTHON
