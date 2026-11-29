@@ -1,0 +1,14 @@
+services:
+  web:
+    build: .
+    ports: ["127.0.0.1::80"]
+  api:
+    build: ./api
+    ports: ["127.0.0.1::8000"]
+    depends_on: [cache]
+  cache:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: ["data:/data"]
+volumes:
+  data:
