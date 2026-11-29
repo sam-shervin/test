@@ -6,6 +6,7 @@ services:
     build: ./api
     ports: ["127.0.0.1::8000"]
     depends_on: [cache]
+    volumes: ["./not-in-repo:/extra:ro"]
   cache:
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "yes"]

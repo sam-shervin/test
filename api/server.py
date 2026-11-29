@@ -12,7 +12,7 @@ def count_visit():
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        body = f"shared workflow v3, visits: {count_visit() if self.path == '/' else 0}\n".encode()
+        body = f"mount skipped v4, visits: {count_visit() if self.path == '/' else 0}\n".encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.send_header("Content-Length", str(len(body)))
